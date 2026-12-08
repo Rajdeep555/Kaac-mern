@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import DataTable from "../../components/DataTable/DataTable";
+import { useFinancialYearRecordAccess } from "../../hooks/useFinancialYearRecordAccess";
 import { useStateChallan } from "../../hooks/useStateChallan";
 import { showToast } from "../../utils/toast";
 import { LuDownload } from "react-icons/lu";
@@ -272,6 +273,13 @@ const StatCard = ({ label, count, onClick, accent = "blue" }) => {
 
 const GeneratedStateChallans = () => {
   const navigate = useNavigate();
+  const {
+    config,
+    ready,
+    loading: fyLoading,
+    canEdit,
+    canDelete,
+  } = useFinancialYearRecordAccess();
   const { challans, loading, error, fetchAll, remove } = useStateChallan();
   const [formattedChallans, setFormattedChallans] = useState([]);
   const [deletingId, setDeletingId] = useState(null);
@@ -316,6 +324,10 @@ const GeneratedStateChallans = () => {
   }, [error]);
 
   const handleDelete = async (row) => {
+    if (!canDelete(row.rawDate)) {
+      showToast("This record is locked for the active financial year", "error");
+      return;
+    }
     const confirmed = window.confirm(
       `Delete challan "${row.challanNo}"? This action cannot be undone.`,
     );
@@ -367,21 +379,31 @@ const GeneratedStateChallans = () => {
     {
       key: "actions",
       label: "Actions",
-      render: (_, row) => (
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => navigate(`/state-challan/${row.id}`)}
-            className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm transition">
-            Edit
-          </button>
-          <button
-            onClick={() => handleDelete(row)}
-            disabled={deletingId === row.id}
-            className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-sm transition disabled:opacity-50">
-            {deletingId === row.id ? "Deleting..." : "Delete"}
-          </button>
-        </div>
-      ),
+      render: (_, row) =>
+        !canEdit(row.rawDate) && !canDelete(row.rawDate) ? (
+          <span
+            className="text-sm text-zinc-500"
+            title="Only active financial year records can be modified">
+            {ready ? "Locked" : "Checking permissions / unavailable"}
+          </span>
+        ) : (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                if (canEdit(row.rawDate)) navigate(`/state-challan/${row.id}`);
+              }}
+              disabled={!canEdit(row.rawDate)}
+              className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm transition">
+              Edit
+            </button>
+            <button
+              onClick={() => handleDelete(row)}
+              disabled={deletingId === row.id || !canDelete(row.rawDate)}
+              className="px-3 py-1 bg-red-600 hover:bg-red-700 text-white rounded text-sm transition disabled:opacity-50">
+              {deletingId === row.id ? "Deleting..." : "Delete"}
+            </button>
+          </div>
+        ),
     },
   ];
 
@@ -409,6 +431,14 @@ const GeneratedStateChallans = () => {
           </svg>
           Refresh
         </button>
+      </div>
+
+      <div className="rounded border border-zinc-300 bg-zinc-50 p-3 text-sm">
+        {fyLoading
+          ? "Checking financial year permissions..."
+          : ready
+            ? `Active Financial Year: ${config.financialYear}. Only records within this year can be edited or deleted.`
+            : "Financial year configuration unavailable. Editing and deletion are disabled."}
       </div>
 
       {/* ── Stats + Date Filter ── */}

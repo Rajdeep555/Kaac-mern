@@ -15,6 +15,19 @@ import { useDdo } from "../../hooks/useDDO";
 import { useDivisions } from "../../hooks/useDivisions.js";
 import { showToast } from "../../utils/toast.js";
 import { useGrants } from "../../hooks/useGrants.js";
+import { useFinancialYearAccess } from "../../hooks/useFinancialYearAccess";
+
+const DATE_FIELDS = [
+  "challanDate",
+  "sanctionLetterDate",
+  "treasuryChallanDate",
+];
+const fyForDate = (date) => {
+  if (!date) return "";
+  const year =
+    Number(date.slice(0, 4)) - (Number(date.slice(5, 7)) < 4 ? 1 : 0);
+  return `${year}-${year + 1}`;
+};
 
 // ─── Financial Year helpers ────────────────────────────────────────────────
 const generateFinancialYears = () => {
@@ -168,10 +181,27 @@ const Spinner = ({ size = 8 }) => (
   </svg>
 );
 
-const StateChallan = () => {
-  const { id } = useParams();
+const StateChallanForm = ({ id }) => {
   const navigate = useNavigate();
   const isEditMode = Boolean(id);
+  const {
+    config,
+    loading: fyLoading,
+    error: fyError,
+    financialYear,
+    refreshConfig,
+    isFieldRestricted,
+    getDateLimits,
+    validateDate,
+  } = useFinancialYearAccess();
+  const [originalDates, setOriginalDates] = useState(null);
+  const restricted = isFieldRestricted("StateChallan", "challanDate") === true;
+  const fyUnavailable =
+    fyLoading ||
+    !config ||
+    Boolean(fyError) ||
+    DATE_FIELDS.some((key) => isFieldRestricted("StateChallan", key) === null);
+  const editNotReady = isEditMode && !originalDates;
 
   const {
     create,
@@ -204,9 +234,29 @@ const StateChallan = () => {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  const originalFY = fyForDate(originalDates?.challanDate);
+  const yearValues = restricted
+    ? [financialYear, originalFY]
+    : [
+        ...generateFinancialYears().map((o) => o.value),
+        financialYear,
+        originalFY,
+      ];
   const financialYearOptions = [
     { label: "Select Financial Year", value: "" },
-    ...generateFinancialYears(),
+    ...[...new Set(yearValues.filter(Boolean))]
+      .sort()
+      .reverse()
+      .map((year) => ({
+        value: year,
+        label:
+          year +
+          (year === financialYear
+            ? " (Active)"
+            : restricted
+              ? " (Original record)"
+              : ""),
+      })),
   ];
 
   const grantSelectOptions = [
@@ -284,10 +334,73 @@ const StateChallan = () => {
   const watchedSubSubHead = watch("subSubHead");
   const watchedDetailHead = watch("detailHead");
 
-  // Reset challanDate when FY or month changes
+  // Only user-driven selector changes clear the date. Edit prefill must not.
   useEffect(() => {
-    setValue("challanDate", "");
-  }, [selectedFY, selectedMonth]);
+    if (fyUnavailable || editNotReady) return;
+    if (
+      restricted &&
+      selectedFY !== financialYear &&
+      !(isEditMode && selectedFY && selectedFY === originalFY)
+    ) {
+      setSelectedFY(financialYear);
+      setSelectedMonth("");
+      // Keep a draft date visible so a changed admin rule cannot silently erase it.
+    } else if (!isEditMode && !selectedFY && financialYear) {
+      setSelectedFY(financialYear);
+    }
+  }, [
+    fyUnavailable,
+    editNotReady,
+    restricted,
+    financialYear,
+    selectedFY,
+    originalFY,
+    isEditMode,
+  ]);
+
+  const unchanged = (key, value) =>
+    isEditMode &&
+    originalDates !== null &&
+    (value || "") === originalDates[key];
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+  const dateError = (key, value) => {
+    const message = validateDate("StateChallan", key, value, {
+      isEditMode: isEditMode && originalDates !== null,
+      originalValue: originalDates?.[key],
+    });
+    if (message) return message;
+    if (key === "challanDate") {
+      if (!value) return "Challan date is required";
+      if (!selectedFY || !selectedMonth || value < dateMin || value > dateMax)
+        return "Date must be within the selected financial year and month";
+      if (restricted && selectedFY !== financialYear && !unchanged(key, value))
+        return "Select the active financial year to change this date";
+    } else if (value && !unchanged(key, value) && value > today) {
+      return "Future dates are not allowed";
+    }
+    return null;
+  };
+  const dateProps = (key) => ({
+    ...getDateLimits("StateChallan", key),
+    disabled: fyUnavailable || editNotReady,
+    historical: unchanged(key, watch(key)),
+    error: !fyUnavailable && !editNotReady ? dateError(key, watch(key)) : null,
+  });
+  const challanDate = watch("challanDate");
+  const historicalFY =
+    restricted && selectedFY !== financialYear && selectedFY === originalFY;
+  const challanDateError =
+    !fyUnavailable && !editNotReady
+      ? dateError("challanDate", challanDate)
+      : null;
+  const hasDateErrors = DATE_FIELDS.some((key) =>
+    Boolean(dateError(key, watch(key))),
+  );
 
   // Sync sector for head hierarchy
   useEffect(() => {
@@ -318,16 +431,18 @@ const StateChallan = () => {
           return;
         }
 
+        setOriginalDates(
+          Object.fromEntries(
+            DATE_FIELDS.map((key) => [key, data[key]?.slice(0, 10) ?? ""]),
+          ),
+        );
         // Store the existing challanNo for display
         setExistingChallanNo(data.challanNo ?? "");
 
         // Restore FY + month from stored date
         if (data.challanDate) {
-          const d = new Date(data.challanDate);
-          const mm = String(d.getMonth() + 1).padStart(2, "0");
-          const yyyy = d.getFullYear();
-          const fyStart = parseInt(mm, 10) >= 4 ? yyyy : yyyy - 1;
-          setSelectedFY(`${fyStart}-${fyStart + 1}`);
+          const mm = data.challanDate.slice(5, 7);
+          setSelectedFY(fyForDate(data.challanDate));
           setSelectedMonth(mm);
           setValue("challanDate", data.challanDate.slice(0, 10));
         }
@@ -458,6 +573,13 @@ const StateChallan = () => {
       isFirstMajorRender.current = false;
       return;
     }
+    if (
+      isEditMode &&
+      (pageLoading ||
+        !editLabels ||
+        String(watchedMajorHead) === String(editLabels.majorHead))
+    )
+      return;
     majorHeadChangedByUser.current = true;
     setHeadFieldsUnlocked(true);
   }, [watchedMajorHead]);
@@ -558,6 +680,20 @@ const StateChallan = () => {
 
   // ── Submit ──────────────────────────────────────────────────────────────
   const onSubmit = async (formData) => {
+    if (fyUnavailable || editNotReady || pageLoading) {
+      showToast(
+        "Financial year configuration or record is unavailable",
+        "error",
+      );
+      return;
+    }
+    for (const key of DATE_FIELDS) {
+      const message = dateError(key, formData[key]);
+      if (message) {
+        showToast(message, "error");
+        return;
+      }
+    }
     try {
       const payload = {
         challanDate: formData.challanDate,
@@ -599,7 +735,7 @@ const StateChallan = () => {
         const assignedNo = result?.challanNo ?? result?.data?.challanNo ?? "—";
         setGeneratedChallanNo(assignedNo);
         reset();
-        setSelectedFY("");
+        setSelectedFY(financialYear || "");
         setSelectedMonth("");
       }
     } catch (err) {
@@ -741,7 +877,42 @@ const StateChallan = () => {
       <FormWrapper
         onSubmit={handleSubmit(onSubmit)}
         isSubmitting={isSubmitting || submitLoading}
+        submitDisabled={
+          fyUnavailable || editNotReady || hasDateErrors || deleting
+        }
         submitText={isEditMode ? "Update Challan" : "Create Challan"}>
+        <div className="col-span-full rounded border border-blue-200 bg-blue-50 p-3 text-sm">
+          {fyLoading ? (
+            "Loading financial year configuration..."
+          ) : fyUnavailable ? (
+            <div className="text-red-600">
+              {fyError ||
+                "Financial year configuration or date rules are unavailable."}
+              <button
+                type="button"
+                onClick={refreshConfig}
+                className="ml-3 underline">
+                Retry
+              </button>
+            </div>
+          ) : (
+            <p>
+              Active Financial Year: <strong>{financialYear}</strong> (
+              {config.startDate} to {config.endDate})
+            </p>
+          )}
+          {editNotReady && (
+            <p className="text-red-600">
+              Original record unavailable. Reload before editing.
+            </p>
+          )}
+          {historicalFY && (
+            <p>
+              Original historical year retained. Select the active year to
+              change the challan date.
+            </p>
+          )}
+        </div>
         {/* ── Financial Year ── */}
         <div className="col-span-full">
           <label className="block text-sm font-medium text-zinc-700 mb-1">
@@ -750,9 +921,23 @@ const StateChallan = () => {
           <select
             className="w-full border border-zinc-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
             value={selectedFY}
+            disabled={
+              fyUnavailable ||
+              editNotReady ||
+              (restricted && (!originalFY || originalFY === financialYear))
+            }
             onChange={(e) => {
-              setSelectedFY(e.target.value);
-              setSelectedMonth("");
+              const year = e.target.value;
+              setSelectedFY(year);
+              if (restricted && year === originalFY && year !== financialYear) {
+                setSelectedMonth(originalDates.challanDate.slice(5, 7));
+                setValue("challanDate", originalDates.challanDate, {
+                  shouldDirty: true,
+                });
+              } else {
+                setSelectedMonth("");
+                setValue("challanDate", "", { shouldDirty: true });
+              }
             }}>
             {financialYearOptions.map((o) => (
               <option key={o.value} value={o.value}>
@@ -770,8 +955,13 @@ const StateChallan = () => {
           <select
             className="w-full border border-zinc-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-zinc-100 disabled:text-zinc-400"
             value={selectedMonth}
-            disabled={!selectedFY}
-            onChange={(e) => setSelectedMonth(e.target.value)}>
+            disabled={
+              !selectedFY || fyUnavailable || editNotReady || historicalFY
+            }
+            onChange={(e) => {
+              setSelectedMonth(e.target.value);
+              setValue("challanDate", "", { shouldDirty: true });
+            }}>
             <option value="">Select Month</option>
             {FY_MONTHS.map((m) => (
               <option key={m.value} value={m.value}>
@@ -790,16 +980,13 @@ const StateChallan = () => {
             type="date"
             min={dateMin}
             max={dateMax}
-            disabled={!selectedMonth}
+            disabled={!selectedMonth || fyUnavailable || editNotReady}
+            readOnly={historicalFY}
             className="w-full border border-zinc-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-zinc-100 disabled:text-zinc-400"
             {...register("challanDate", {
               required: "Challan date is required",
               validate: (v) => {
-                if (dateMin && v < dateMin)
-                  return `Date must be within selected month`;
-                if (dateMax && v > dateMax)
-                  return `Date must be within selected month`;
-                return true;
+                return dateError("challanDate", v) || true;
               },
             })}
           />
@@ -808,9 +995,9 @@ const StateChallan = () => {
               Valid range: {dateMin} → {dateMax}
             </p>
           )}
-          {errors.challanDate && (
+          {(challanDateError || errors.challanDate) && (
             <p className="mt-1 text-xs text-red-500">
-              {errors.challanDate.message}
+              {challanDateError || errors.challanDate?.message}
             </p>
           )}
         </div>
@@ -1073,7 +1260,7 @@ const StateChallan = () => {
           label="Sanction Letter Date"
           name="sanctionLetterDate"
           register={register}
-          {...register("sanctionLetterDate")}
+          {...dateProps("sanctionLetterDate")}
         />
         <SelectField
           label="Treasury Code"
@@ -1091,7 +1278,7 @@ const StateChallan = () => {
           label="Treasury Challan Date"
           name="treasuryChallanDate"
           register={register}
-          {...register("treasuryChallanDate")}
+          {...dateProps("treasuryChallanDate")}
         />
         <TextAreaField
           label="Remarks"
@@ -1102,6 +1289,11 @@ const StateChallan = () => {
       </FormWrapper>
     </div>
   );
+};
+
+const StateChallan = () => {
+  const { id } = useParams();
+  return <StateChallanForm key={id || "create"} id={id} />;
 };
 
 export default StateChallan;

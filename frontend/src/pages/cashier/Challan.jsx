@@ -1,4 +1,6 @@
+import { useFinancialYearRecordAccess } from "../../hooks/useFinancialYearRecordAccess";
 import { useState } from "react";
+import { useFinancialYearAccess } from "../../hooks/useFinancialYearAccess";
 import { useForm } from "react-hook-form";
 import FormWrapper from "../../components/Forms/FormWrapper";
 import InputField from "../../components/Forms/InputField";
@@ -36,10 +38,22 @@ const LockedInput = ({ label, value }) => (
   </div>
 );
 
-const Challan = () => {
+const ChallanForm = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const isEditMode = Boolean(id);
+  const {
+    config,
+    loading: fyLoading,
+    error: fyError,
+    getDateLimits,
+    validateDate,
+    isFieldRestricted,
+  } = useFinancialYearAccess();
+  const { ready: recordAccessReady, canEdit } = useFinancialYearRecordAccess();
+  const [original, setOriginal] = useState(null);
+  const [lookupPending, setLookupPending] = useState(false);
+  const lookupSequence = useRef(0);
 
   // ── Key that increments after each successful create, triggering a fresh challan-no fetch ──
   const [challanFetchKey, setChallanFetchKey] = useState(0);
@@ -97,6 +111,9 @@ const Challan = () => {
       detailHead: "",
       treasuryName: "",
       treasuryChallanNo: "",
+      counterfoilNo: "",
+      counterfoilDate: "",
+      challanDate: "",
       treasuryChallanDate: "",
       totalAmount: "",
       amountInWords: "",
@@ -118,6 +135,13 @@ const Challan = () => {
         const res = await getChallanById(id);
         if (res.data.success) {
           const data = res.data.data;
+          setOriginal({
+            id,
+            counterfoilNo: String(data.counterfoilNo || ""),
+            counterfoilDate: data.counterfoilDate?.slice(0, 10) || "",
+            challanDate: data.challanDate?.slice(0, 10) || "",
+            treasuryChallanDate: data.treasuryChallanDate?.slice(0, 10) || "",
+          });
 
           setValue("counterfoilNo", data.counterfoilNo || "");
           setValue(
@@ -390,46 +414,55 @@ const Challan = () => {
   const counterfoilNo = watch("counterfoilNo");
 
   useEffect(() => {
-    if (!counterfoilNo) {
+    const sequence = ++lookupSequence.current;
+    if (isEditMode && original?.id !== id) return;
+    if (isEditMode && String(counterfoilNo || "") === original.counterfoilNo) {
+      setValue("counterfoilDate", original.counterfoilDate);
       setCounterfoilError("");
+      setLookupPending(false);
       return;
     }
+    setValue("counterfoilDate", "");
+    setCounterfoilError("");
+    if (!counterfoilNo) {
+      setLookupPending(false);
+      return;
+    }
+    setLookupPending(true);
     const timer = setTimeout(async () => {
       try {
         const res = await getCashReceiptByCounterfoil(
           counterfoilNo,
           isEditMode ? id : undefined,
         );
-        if (res.data.success) {
-          showToast("Counterfoil no found", "success");
-          setCounterfoilError("");
-          const receipt = res.data.data;
-          setValue("totalAmount", receipt.rupeesInCash);
-          setValue("amountInWords", rupeesToWords(receipt.rupeesInCash));
-          setValue(
-            "counterfoilDate",
-            receipt.date ? receipt.date.slice(0, 10) : "",
-          );
-        }
+        if (sequence !== lookupSequence.current) return;
+        if (!res.data.success) throw new Error("Counterfoil no not found");
+        const receipt = res.data.data;
+        setValue("totalAmount", String(receipt.rupeesInCash ?? ""));
+        setValue("amountInWords", rupeesToWords(receipt.rupeesInCash));
+        setValue("counterfoilDate", receipt.date?.slice(0, 10) || "");
+        showToast("Counterfoil no found", "success");
       } catch (error) {
-        if (
+        if (sequence !== lookupSequence.current) return;
+        setCounterfoilError(
           error.response?.status === 409 &&
-          error.response?.data?.alreadyInserted
-        ) {
-          setCounterfoilError(
-            error.response.data.message ||
-              "This counterfoil no. is already inserted.",
-          );
-        } else {
-          setCounterfoilError("Counterfoil no not found");
-        }
+            error.response?.data?.alreadyInserted
+            ? error.response.data.message ||
+                "This counterfoil no. is already inserted."
+            : "Counterfoil no not found",
+        );
         setValue("totalAmount", "");
         setValue("amountInWords", "");
         setValue("counterfoilDate", "");
+      } finally {
+        if (sequence === lookupSequence.current) setLookupPending(false);
       }
     }, 300);
-    return () => clearTimeout(timer);
-  }, [counterfoilNo, setValue, isEditMode, id]);
+    return () => {
+      clearTimeout(timer);
+      lookupSequence.current++;
+    };
+  }, [counterfoilNo, setValue, isEditMode, id, original]);
 
   // ─── Amount → Words ────────────────────────────────────────────────────────
   useEffect(() => {
@@ -441,13 +474,6 @@ const Challan = () => {
     if (isNaN(raw)) return;
     setValue("totalAmount", formatIndianNumber(raw));
     setValue("amountInWords", rupeesToWords(raw));
-  }, [totalAmount, setValue]);
-
-  useEffect(() => {
-    if (!totalAmount) return;
-    const raw = totalAmount.replace(/,/g, "");
-    setValue("totalAmount", formatIndianNumber(raw), { shouldValidate: true });
-    setValue("amountInWords", rupeesToWords(raw), { shouldValidate: true });
   }, [totalAmount, setValue]);
 
   // ─── Auto Challan Number ───────────────────────────────────────────────────
@@ -475,7 +501,74 @@ const Challan = () => {
   }, [setValue, isEditMode, challanFetchKey]); // <-- challanFetchKey added here
 
   // ─── Submit ────────────────────────────────────────────────────────────────
+  const dateKeys = ["counterfoilDate", "challanDate", "treasuryChallanDate"];
+  const fyUnavailable =
+    fyLoading ||
+    Boolean(fyError) ||
+    !config ||
+    dateKeys.some((key) => isFieldRestricted("Challan", key) === null);
+  const editNotReady =
+    isEditMode && (original?.id !== id || !isInitialDataLoaded);
+  const unchanged = (key, value) =>
+    isEditMode &&
+    original?.id === id &&
+    value === original[key] &&
+    (key !== "counterfoilDate" ||
+      String(counterfoilNo || "") === original.counterfoilNo);
+  const dateError = (key, value) => {
+    if (isEditMode && key === "challanDate" && !canEdit(value)) {
+      return "Challan date must remain within the active financial year";
+    }
+    const historical = unchanged(key, value);
+    const error = validateDate("Challan", key, value, {
+      isEditMode: historical,
+      originalValue: original?.[key],
+    });
+    if (error) return error;
+    const today = new Date().toLocaleDateString("en-CA", {
+      timeZone: "Asia/Kolkata",
+    });
+    if (!historical && value && value > today)
+      return "Future dates are not allowed";
+    return null;
+  };
+  const dateProps = (key) => {
+    const value = watch(key) || "";
+    return {
+      ...getDateLimits("Challan", key),
+      historical: unchanged(key, value),
+      disabled: fyUnavailable || editNotReady,
+      error: !fyUnavailable && !editNotReady ? dateError(key, value) : null,
+    };
+  };
+  const hasDateError =
+    !fyUnavailable &&
+    !editNotReady &&
+    dateKeys.some((key) => dateError(key, watch(key) || ""));
+  const recordLocked = isEditMode && !canEdit(original?.challanDate);
+  const submitBlocked =
+    recordLocked ||
+    fyUnavailable ||
+    editNotReady ||
+    lookupPending ||
+    Boolean(counterfoilError) ||
+    hasDateError;
+
   const onSubmit = async (data) => {
+    if (submitBlocked) {
+      showToast(
+        "Resolve financial year or counterfoil errors before submitting",
+        "error",
+      );
+      return;
+    }
+    for (const key of dateKeys) {
+      const error = dateError(key, data[key] || "");
+      if (error) {
+        showToast(error, "error");
+        return;
+      }
+    }
     const payload = {
       counterfoilNo: data.counterfoilNo,
       counterfoilDate: data.counterfoilDate,
@@ -511,7 +604,10 @@ const Challan = () => {
         setChallanFetchKey((prev) => prev + 1);
       }
     } catch (error) {
-      showToast("Something went wrong", "error");
+      showToast(
+        error.response?.data?.message || "Something went wrong",
+        "error",
+      );
     }
   };
 
@@ -545,6 +641,24 @@ const Challan = () => {
 
   const headFieldsLocked = isEditMode && !headFieldsUnlocked;
 
+  if (isEditMode && original?.id === id && recordAccessReady && recordLocked) {
+    return (
+      <div className="p-6 space-y-4">
+        <h1 className="font-unbounded">Edit Challan</h1>
+        <p className="text-sm text-zinc-600">
+          {!recordAccessReady || original?.id !== id
+            ? "Checking record access. If this persists, return to the list and refresh."
+            : "This challan belongs to a locked financial year and cannot be edited."}
+        </p>
+        <button
+          className="px-4 py-2 rounded bg-[#0f2744] text-white"
+          onClick={() => navigate("/generated-challan")}>
+          Back to Challans
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen w-full px-5 py-3 pb-6">
       <div className="border-b border-zinc-400 leading-9">
@@ -563,9 +677,24 @@ const Challan = () => {
         </h1>
       </div>
 
+      <div className="mt-4 rounded border border-zinc-300 bg-zinc-50 p-3 text-sm">
+        {fyLoading
+          ? "Checking financial year configuration..."
+          : fyUnavailable
+            ? fyError ||
+              "Financial year configuration is unavailable or incomplete. Contact admin."
+            : `Active Financial Year: ${config.financialYear} (${config.startDate} to ${config.endDate})`}
+        {isEditMode && (
+          <p>
+            Original dates may remain unchanged. New restricted dates must be
+            within the active financial year.
+          </p>
+        )}
+      </div>
       <FormWrapper
         onSubmit={handleSubmit(onSubmit)}
-        isSubmitting={isSubmitting}>
+        isSubmitting={isSubmitting}
+        submitDisabled={submitBlocked}>
         {/* ── Counterfoil No ── */}
         <div>
           <InputField
@@ -586,7 +715,7 @@ const Challan = () => {
           name="counterfoilDate"
           register={register}
           readonly={true}
-          {...register("counterfoilDate")}
+          {...dateProps("counterfoilDate")}
         />
 
         {/* ── Challan No ── */}
@@ -614,7 +743,7 @@ const Challan = () => {
           label="Challan Date"
           name="challanDate"
           register={register}
-          {...register("challanDate")}
+          {...dateProps("challanDate")}
         />
 
         {/* ── Type ── */}
@@ -770,7 +899,7 @@ const Challan = () => {
           label="Treasury Challan Date"
           name="treasuryChallanDate"
           register={register}
-          {...register("treasuryChallanDate")}
+          {...dateProps("treasuryChallanDate")}
         />
 
         {/* ── Total Amount ── */}
@@ -795,6 +924,11 @@ const Challan = () => {
       </FormWrapper>
     </div>
   );
+};
+
+const Challan = () => {
+  const { id } = useParams();
+  return <ChallanForm key={id || "new"} />;
 };
 
 export default Challan;

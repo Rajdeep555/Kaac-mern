@@ -30,6 +30,7 @@ export const mapBackendToForm = (data) => {
         salaryType: data.salaryType || "SALARY",
         planType: data.planType || "",
         financialYear: data.financialYear || "",
+        month: toDate(data.voucherDate).slice(5, 7),
         objectHead: data.objectHead || "",
 
         payOfficers: data.payOfficers ?? "",

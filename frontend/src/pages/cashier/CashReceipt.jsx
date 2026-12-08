@@ -4,7 +4,8 @@ import Breadcrumbs from "../../components/ui/Breadcrumbs";
 import InputField from "../../components/Forms/InputField";
 import DateField from "../../components/Forms/DateField";
 import { useNavigate, useParams } from "react-router-dom";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import { useFinancialYearAccess } from "../../hooks/useFinancialYearAccess";
 import {
   createCashReceipt,
   getCashReceiptById,
@@ -13,98 +14,197 @@ import {
 import { getGeneratedCounterfoilNo } from "../../api/counterfoil.api.js";
 import { showToast } from "../../utils/toast.js";
 
-// ✅ Cache lives OUTSIDE component — persists across mounts/navigations
-const receiptCache = {};
+const FORM_KEY = "CashReceipt";
+const DATE_FIELDS = ["date", "letterDate"];
+const DEFAULT_VALUES = {
+  counterfoilNo: "",
+  date: "",
+  receivedFrom: "",
+  letterNo: "",
+  letterDate: "",
+  rupeesInCash: "",
+  byChequeBank: "",
+};
 
-const CashReceipt = () => {
-  const { id } = useParams();
+const getToday = () =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  })
+    .formatToParts(new Date())
+    .filter((p) => p.type !== "literal")
+    .reduce((acc, p) => ({ ...acc, [p.type]: p.value }), {});
+
+const CashReceiptForm = ({ id }) => {
   const navigate = useNavigate();
-  const [isFetching, setIsFetching] = useState(false);
-  const [isCounterfoilLoading, setIsCounterfoilLoading] = useState(false);
-  const hasFetched = useRef(false);
+  const isEditMode = Boolean(id);
+  const [isFetching, setIsFetching] = useState(isEditMode);
+  const [isCounterfoilLoading, setIsCounterfoilLoading] = useState(!isEditMode);
+  const [original, setOriginal] = useState(null);
+  const [loadError, setLoadError] = useState("");
+  const [fetchKey, setFetchKey] = useState(0);
+  const [counterfoilKey, setCounterfoilKey] = useState(0);
+
+  const {
+    config,
+    loading,
+    error,
+    financialYear,
+    startDate,
+    endDate,
+    refreshConfig,
+    isFieldRestricted,
+    getDateLimits,
+    validateDate,
+  } = useFinancialYearAccess();
 
   const {
     register,
     handleSubmit,
     reset,
     setValue,
+    watch,
     formState: { errors, isSubmitting },
-  } = useForm();
+  } = useForm({ defaultValues: DEFAULT_VALUES });
 
-  const isEditMode = Boolean(id);
+  // Always load fresh original dates for historical editing.
+  useEffect(() => {
+    if (!isEditMode) return;
+    let cancelled = false;
+    setIsFetching(true);
+    setLoadError("");
+    setOriginal(null);
+    const load = async () => {
+      try {
+        const res = await getCashReceiptById(id);
+        if (!res.data.success || !res.data.data)
+          throw new Error("Receipt not found");
+        if (cancelled) return;
+        const data = res.data.data;
+        const dates = {
+          date: data.date?.slice(0, 10) || "",
+          letterDate: data.letterDate?.slice(0, 10) || "",
+        };
+        setOriginal(dates);
+        reset({ ...data, ...dates });
+      } catch (err) {
+        if (!cancelled)
+          setLoadError(
+            err.response?.data?.message || "Failed to load receipt data",
+          );
+      } finally {
+        if (!cancelled) setIsFetching(false);
+      }
+    };
+    load();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, isEditMode, reset, fetchKey]);
 
-  /* ================= FETCH NEXT COUNTERFOIL NO (CREATE MODE ONLY) ================= */
+  // Generate a fresh counterfoil number on mount and after successful creation.
   useEffect(() => {
     if (isEditMode) return;
-
-    const fetchCounterfoilNo = async () => {
-      setIsCounterfoilLoading(true);
+    let cancelled = false;
+    setIsCounterfoilLoading(true);
+    setValue("counterfoilNo", "");
+    const load = async () => {
       try {
         const res = await getGeneratedCounterfoilNo();
-        if (res.data.success) {
+        if (!res.data.success || !res.data.counterfoilNo)
+          throw new Error("Counterfoil unavailable");
+        if (!cancelled)
           setValue("counterfoilNo", res.data.counterfoilNo, {
             shouldDirty: false,
             shouldValidate: false,
           });
+      } catch (err) {
+        if (!cancelled) {
+          setValue("counterfoilNo", "ERROR");
+          showToast("Failed to generate counterfoil number", "error");
         }
-      } catch (error) {
-        console.error("Failed to fetch counterfoil number", error);
-        showToast("Failed to generate counterfoil number", "error");
-        setValue("counterfoilNo", "ERROR");
       } finally {
-        setIsCounterfoilLoading(false);
+        if (!cancelled) setIsCounterfoilLoading(false);
       }
     };
-
-    fetchCounterfoilNo();
-  }, [isEditMode, setValue]);
-
-  /* ================= LOAD DATA FOR EDIT MODE ================= */
-  useEffect(() => {
-    if (!isEditMode) return;
-    if (hasFetched.current) return;
-    hasFetched.current = true;
-
-    const applyData = (data) => {
-      reset({
-        ...data,
-        date: data.date ? data.date.slice(0, 10) : "",
-        letterDate: data.letterDate ? data.letterDate.slice(0, 10) : "",
-      });
+    load();
+    return () => {
+      cancelled = true;
     };
+  }, [isEditMode, setValue, counterfoilKey]);
 
-    // ✅ Use cache if available — zero API call
-    if (receiptCache[id]) {
-      applyData(receiptCache[id]);
+  const fyUnavailable =
+    loading ||
+    Boolean(error) ||
+    !config ||
+    DATE_FIELDS.some((key) => isFieldRestricted(FORM_KEY, key) === null);
+  const editNotReady = isEditMode && !original;
+  const unchanged = (key, value) =>
+    isEditMode && original !== null && value === original[key];
+
+  const dateError = (key, value) => {
+    const message = validateDate(FORM_KEY, key, value, {
+      isEditMode: isEditMode && original !== null,
+      originalValue: original?.[key],
+    });
+    if (message) return message;
+    if (!value || unchanged(key, value)) return null;
+    const { year, month, day } = getToday();
+    if (value > `${year}-${month}-${day}`)
+      return "Future dates are not allowed";
+    return null;
+  };
+
+  const dateProps = (key) => {
+    const value = watch(key) || "";
+    return {
+      ...getDateLimits(FORM_KEY, key),
+      disabled: fyUnavailable || editNotReady,
+      historical: unchanged(key, value),
+      error:
+        (!fyUnavailable && !editNotReady ? dateError(key, value) : null) ||
+        errors[key]?.message,
+    };
+  };
+
+  const counterfoilNo = watch("counterfoilNo");
+  const counterfoilUnavailable =
+    !isEditMode &&
+    (isCounterfoilLoading || !counterfoilNo || counterfoilNo === "ERROR");
+  const hasInvalidDate =
+    !fyUnavailable &&
+    !editNotReady &&
+    DATE_FIELDS.some((key) => Boolean(dateError(key, watch(key) || "")));
+  const submitDisabled =
+    fyUnavailable ||
+    editNotReady ||
+    isFetching ||
+    counterfoilUnavailable ||
+    hasInvalidDate;
+
+  const onSubmit = async (data) => {
+    if (fyUnavailable || editNotReady || isFetching || counterfoilUnavailable) {
+      showToast(
+        "Receipt or financial year configuration is not ready",
+        "error",
+      );
       return;
     }
-
-    const fetchReceipt = async () => {
-      setIsFetching(true);
-      try {
-        const res = await getCashReceiptById(id);
-        if (res.data.success) {
-          const data = res.data.data;
-          receiptCache[id] = data;
-          applyData(data);
-        }
-      } catch (error) {
-        console.error("Failed to fetch receipt", error);
-        showToast("Failed to load receipt data", "error");
-      } finally {
-        setIsFetching(false);
+    for (const key of DATE_FIELDS) {
+      const message = dateError(key, data[key] || "");
+      if (message) {
+        showToast(
+          `${key === "date" ? "Receipt Date" : "Letter Date"}: ${message}`,
+          "error",
+        );
+        return;
       }
-    };
-
-    fetchReceipt();
-  }, [id, isEditMode]);
-
-  /* ================= SUBMIT ================= */
-  const onSubmit = async (data) => {
+    }
     try {
       if (isEditMode) {
         const res = await updateCashReceipt(id, data);
-        delete receiptCache[id];
         showToast("Receipt Updated Successfully!", "success");
         navigate("/generated-cash-receipt", {
           state: { receipt: res.data.data },
@@ -112,26 +212,16 @@ const CashReceipt = () => {
       } else {
         await createCashReceipt(data);
         showToast("Receipt Created Successfully!", "success");
-        reset();
-        // ✅ After reset + create, fetch a fresh counterfoil number for next entry
-        try {
-          setIsCounterfoilLoading(true);
-          const res = await getGeneratedCounterfoilNo();
-          if (res.data.success) {
-            setValue("counterfoilNo", res.data.counterfoilNo, {
-              shouldDirty: false,
-              shouldValidate: false,
-            });
-          }
-        } catch {
-          // non-fatal — user can refresh
-        } finally {
-          setIsCounterfoilLoading(false);
-        }
+        setIsCounterfoilLoading(true);
+        reset(DEFAULT_VALUES);
+        setCounterfoilKey((prev) => prev + 1);
       }
-    } catch (error) {
-      console.error("Failed to submit receipt", error);
-      showToast("Failed to submit receipt", "error");
+    } catch (err) {
+      console.error("Failed to submit receipt", err);
+      showToast(
+        err.response?.data?.message || "Failed to submit receipt",
+        "error",
+      );
     }
   };
 
@@ -142,17 +232,42 @@ const CashReceipt = () => {
           items={[
             { label: "Dashboard", path: "/" },
             { label: "Cash Receipt", path: "/cash-receipt" },
-            {
-              label: isEditMode ? "Edit Cash Receipt" : "Create Cash Receipt",
-            },
+            { label: isEditMode ? "Edit Cash Receipt" : "Create Cash Receipt" },
           ]}
         />
         <h1 className="font-unbounded">
           {isEditMode ? "Edit Cash Receipt" : "You Are Adding a New Record"}
         </h1>
       </div>
-
-      {/* ✅ Full page loader while fetching edit data */}
+      <div className="mt-4 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm">
+        {loading ? (
+          "Loading financial year configuration..."
+        ) : fyUnavailable ? (
+          <div className="flex items-center justify-between gap-3 text-red-600">
+            <span>
+              {error ||
+                "Financial year configuration is unavailable or incomplete."}
+            </span>
+            <button type="button" onClick={refreshConfig} className="underline">
+              Retry
+            </button>
+          </div>
+        ) : (
+          <>
+            <p className="font-semibold text-[#0f2744]">
+              Active Financial Year: {financialYear}
+            </p>
+            <p className="text-zinc-600">
+              Restricted dates: {startDate} to {endDate}
+            </p>
+            {isEditMode && (
+              <p className="text-zinc-600">
+                Original historical dates may remain unchanged.
+              </p>
+            )}
+          </>
+        )}
+      </div>
       {isFetching ? (
         <div className="flex flex-col items-center justify-center h-64 gap-3 text-gray-500">
           <svg
@@ -171,30 +286,49 @@ const CashReceipt = () => {
           </svg>
           <span className="text-sm font-medium">Loading receipt data...</span>
         </div>
+      ) : loadError ? (
+        <div className="mt-4 text-red-600 text-sm">
+          {loadError}{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => setFetchKey((k) => k + 1)}>
+            Retry
+          </button>
+        </div>
       ) : (
         <FormWrapper
           onSubmit={handleSubmit(onSubmit)}
           submitText={isEditMode ? "Update" : "Submit"}
-          isSubmitting={isSubmitting}>
-          <InputField
-            label="Counterfoil No."
-            name="counterfoilNo"
-            register={register}
-            required
-            readonly
-            placeholder={isCounterfoilLoading ? "Generating..." : ""}
-            helperText="( Auto generated by system )"
-            error={errors.counterfoilNo?.message}
-          />
-
+          isSubmitting={isSubmitting}
+          submitDisabled={submitDisabled}>
+          <div>
+            <InputField
+              label="Counterfoil No."
+              name="counterfoilNo"
+              register={register}
+              required
+              readonly
+              placeholder={isCounterfoilLoading ? "Generating..." : ""}
+              helperText="( Auto generated by system )"
+              error={errors.counterfoilNo?.message}
+            />
+            {!isEditMode && !isCounterfoilLoading && counterfoilUnavailable && (
+              <button
+                type="button"
+                className="text-sm text-blue-600 underline"
+                onClick={() => setCounterfoilKey((k) => k + 1)}>
+                Retry counterfoil generation
+              </button>
+            )}
+          </div>
           <DateField
             label="Date"
             name="date"
             register={register}
-            required
-            error={errors.date?.message}
+            validation={{ required: "Receipt date is required" }}
+            {...dateProps("date")}
           />
-
           <InputField
             label="Received From"
             name="receivedFrom"
@@ -202,7 +336,6 @@ const CashReceipt = () => {
             required
             error={errors.receivedFrom?.message}
           />
-
           <InputField
             label="Letter No"
             name="letterNo"
@@ -210,15 +343,13 @@ const CashReceipt = () => {
             required
             error={errors.letterNo?.message}
           />
-
           <DateField
             label="Letter Date"
             name="letterDate"
             register={register}
-            required
-            error={errors.letterDate?.message}
+            validation={{ required: "Letter date is required" }}
+            {...dateProps("letterDate")}
           />
-
           <InputField
             label="Rupees In Cash"
             name="rupeesInCash"
@@ -226,7 +357,6 @@ const CashReceipt = () => {
             required
             error={errors.rupeesInCash?.message}
           />
-
           <InputField
             label="By Cheque/Bank"
             name="byChequeBank"
@@ -238,6 +368,12 @@ const CashReceipt = () => {
       )}
     </div>
   );
+};
+
+// Reset form state when switching between receipt IDs or create/edit mode.
+const CashReceipt = () => {
+  const { id } = useParams();
+  return <CashReceiptForm key={id || "create"} id={id} />;
 };
 
 export default CashReceipt;

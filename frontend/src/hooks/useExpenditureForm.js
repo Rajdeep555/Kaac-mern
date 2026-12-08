@@ -26,6 +26,7 @@ export const useExpenditureForm = () => {
             salaryType: "SALARY",
             planType: "",
             financialYear: "",
+            month: "",
             objectHead: "",
 
             payOfficers: "",

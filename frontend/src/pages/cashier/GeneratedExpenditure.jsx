@@ -5,7 +5,8 @@ import TableButton from "../../components/ui/TableButton";
 import { useNavigate } from "react-router-dom";
 import { useCashierExpenditures } from "../../hooks/useCashierExpenditures.js";
 import { deleteExpenditure } from "../../api/expenditure.api.js";
-import { LuReceipt, LuDownload } from "react-icons/lu";
+import { LuReceipt, LuDownload, LuLock } from "react-icons/lu";
+import { useFinancialYearRecordAccess } from "../../hooks/useFinancialYearRecordAccess";
 // ✅ Truncate helper
 const Truncate = ({ text, max = 20 }) => {
   if (!text) return "-";
@@ -310,6 +311,13 @@ const StatCard = ({ label, count, onClick, accent = "blue" }) => {
 const GeneratedExpenditure = () => {
   const navigate = useNavigate();
   const {
+    config,
+    ready,
+    loading: fyLoading,
+    canEdit,
+    canDelete,
+  } = useFinancialYearRecordAccess();
+  const {
     data: expenditures,
     loading,
     invalidate,
@@ -328,10 +336,20 @@ const GeneratedExpenditure = () => {
   const [activeModal, setActiveModal] = useState(null); // "today" | "filtered" | null
 
   const handleDeleteClick = (row) => {
+    if (!canDelete(row.rawDate)) {
+      alert("This expenditure is locked for the active financial year.");
+      return;
+    }
     setConfirmModal({ isOpen: true, id: row.id, voucherNo: row.voucherNo });
   };
 
   const handleConfirmDelete = async () => {
+    if (isDeleting) return;
+    if (!canDeleteConfirmedRecord) {
+      alert("This expenditure is locked for the active financial year.");
+      handleCancelDelete();
+      return;
+    }
     setIsDeleting(true);
     try {
       await deleteExpenditure(confirmModal.id);
@@ -339,7 +357,10 @@ const GeneratedExpenditure = () => {
       setConfirmModal({ isOpen: false, id: null, voucherNo: "" });
     } catch (error) {
       console.error("Failed to delete expenditure", error);
-      alert("Failed to delete expenditure. Please try again.");
+      alert(
+        error.response?.data?.message ||
+          "Failed to delete expenditure. Please try again.",
+      );
     } finally {
       setIsDeleting(false);
     }
@@ -357,6 +378,13 @@ const GeneratedExpenditure = () => {
       grossAmountNum: Number(row.grossAmount) || 0,
     }));
   }, [expenditures]);
+
+  const confirmedRecord = enrichedExpenditures.find(
+    (row) => row.id === confirmModal.id,
+  );
+  const canDeleteConfirmedRecord = Boolean(
+    confirmedRecord && canDelete(confirmedRecord.rawDate),
+  );
 
   // ── Today's generated expenditures ──
   const todayExpenditures = useMemo(
@@ -420,16 +448,29 @@ const GeneratedExpenditure = () => {
             onClick={() => navigate(`/expenditures/${row.id}/view`)}>
             View
           </button>
-          <button
-            className="text-blue-600 hover:underline text-sm"
-            onClick={() => navigate(`/expenditures/${row.id}`)}>
-            Edit
-          </button>
-          <button
-            className="text-red-500 hover:underline text-sm"
-            onClick={() => handleDeleteClick(row)}>
-            Delete
-          </button>
+          {canEdit(row.rawDate) && (
+            <button
+              className="text-blue-600 hover:underline text-sm"
+              onClick={() => {
+                if (canEdit(row.rawDate)) navigate(`/expenditures/${row.id}`);
+              }}>
+              Edit
+            </button>
+          )}
+          {canDelete(row.rawDate) && (
+            <button
+              className="text-red-500 hover:underline text-sm"
+              onClick={() => handleDeleteClick(row)}>
+              Delete
+            </button>
+          )}
+          {!canEdit(row.rawDate) && !canDelete(row.rawDate) && (
+            <span
+              className="inline-flex items-center gap-1 text-zinc-500 text-sm"
+              title="Only active financial year records can be modified">
+              <LuLock size={14} /> Locked
+            </span>
+          )}
         </div>
       ),
     },
@@ -438,6 +479,14 @@ const GeneratedExpenditure = () => {
   return (
     <div className="p-6 space-y-6">
       <h1 className="font-unbounded text-3xl font-normal">Expenditures</h1>
+
+      <div className="rounded border border-zinc-300 bg-zinc-50 p-3 text-sm">
+        {fyLoading
+          ? "Checking financial year permissions..."
+          : ready
+            ? `Active Financial Year: ${config.financialYear}. Only expenditures within this year can be edited or deleted.`
+            : "Financial year configuration unavailable. Editing and deletion are disabled."}
+      </div>
 
       {/* ── Stats + Date Filter ── */}
       <div className="flex flex-wrap items-end gap-4">
@@ -526,6 +575,12 @@ const GeneratedExpenditure = () => {
               </span>
               ? This action cannot be undone.
             </p>
+            {!canDeleteConfirmedRecord && (
+              <p className="text-sm text-red-600">
+                This record cannot currently be deleted under the active
+                financial year.
+              </p>
+            )}
             <div className="flex justify-end gap-3 pt-2">
               <button
                 onClick={handleCancelDelete}
@@ -536,7 +591,7 @@ const GeneratedExpenditure = () => {
               </button>
               <button
                 onClick={handleConfirmDelete}
-                disabled={isDeleting}
+                disabled={isDeleting || !canDeleteConfirmedRecord}
                 className="px-4 py-2 text-sm rounded-lg bg-red-500 text-white 
                            hover:bg-red-600 disabled:opacity-50">
                 {isDeleting ? "Deleting..." : "Delete"}

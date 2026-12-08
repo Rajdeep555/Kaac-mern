@@ -26,6 +26,10 @@ import {
   getExpenditureById,
 } from "../../api/expenditure.api.js";
 import { useForm } from "react-hook-form";
+import {
+  useExpenditureFinancialYear,
+  monthFromDate,
+} from "../../hooks/useExpenditureFinancialYear";
 import BasicDetailsSection from "../../components/Expenditure/BasicDetailsSection.jsx";
 import HeadHierarchySection from "../../components/Expenditure/HeadHierarchySection.jsx";
 import AmountBreakupSection from "../../components/Expenditure/AmountBreakupSection.jsx";
@@ -54,12 +58,13 @@ const DEFAULT_ALERT = {
   isSuccess: true,
 };
 
-const Expenditure = () => {
+const ExpenditureRecord = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const isEditMode = Boolean(id);
   const { invalidate } = useCashierExpenditures();
 
+  const [original, setOriginal] = useState(null);
   const [isDataLoaded, setIsDataLoaded] = useState(false);
   const [isExpenditureLoading, setIsExpenditureLoading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -105,6 +110,7 @@ const Expenditure = () => {
       salaryType: "SALARY",
       planType: "",
       financialYear: "",
+      month: "",
       objectHead: "",
 
       payOfficers: 0,
@@ -163,6 +169,12 @@ const Expenditure = () => {
       treasuryDate: "",
     },
   });
+
+  const fyAccess = useExpenditureFinancialYear(
+    { watch, setValue },
+    isEditMode,
+    original,
+  );
 
   /* ================= WATCH ================= */
   const sector = watch("sector");
@@ -248,6 +260,8 @@ const Expenditure = () => {
             treasuryDate: toDateInput(data.treasuryDate),
           };
 
+          flatData.month = monthFromDate(flatData.voucherDate);
+          setOriginal(flatData);
           reset(flatData);
           setIsDataLoaded(true);
         } catch (error) {
@@ -808,6 +822,16 @@ const Expenditure = () => {
 
   /* ================= SUBMIT ================= */
   const onSubmit = async (data) => {
+    const dateError = fyAccess.validateSubmission(data);
+    if (dateError) {
+      setAlertModal({
+        isOpen: true,
+        title: "Invalid date",
+        message: dateError,
+        isSuccess: false,
+      });
+      return;
+    }
     setIsSubmitting(true);
     try {
       const payload = transformDataForBackend(data);
@@ -915,8 +939,12 @@ const Expenditure = () => {
       <FormWrapper
         onSubmit={handleSubmit(onSubmit)}
         submitText={isEditMode ? "Update" : "Submit"}
-        isSubmitting={isSubmitting}>
+        isSubmitting={isSubmitting}
+        submitDisabled={
+          fyAccess.blocked || !isDataLoaded || isExpenditureLoading
+        }>
         <BasicDetailsSection
+          fyAccess={fyAccess}
           register={register}
           control={control}
           departments={departments}
@@ -1007,6 +1035,7 @@ const Expenditure = () => {
           label="Cheque Issue Date"
           name="chequeIssueDate"
           register={register}
+          {...fyAccess.dateProps("chequeIssueDate")}
         />
 
         <SelectField
@@ -1030,6 +1059,7 @@ const Expenditure = () => {
           label="Treasury Date"
           name="treasuryDate"
           register={register}
+          {...fyAccess.dateProps("treasuryDate")}
         />
       </FormWrapper>
 
@@ -1046,4 +1076,8 @@ const Expenditure = () => {
   );
 };
 
+const Expenditure = () => {
+  const { id } = useParams();
+  return <ExpenditureRecord key={id || "create"} />;
+};
 export default Expenditure;

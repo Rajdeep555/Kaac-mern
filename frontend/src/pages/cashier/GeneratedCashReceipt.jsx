@@ -7,6 +7,8 @@ import {
 } from "../../api/cashReceipt.api";
 import { showToast } from "../../utils/toast";
 import { LuDownload } from "react-icons/lu";
+import { FiLock } from "react-icons/fi";
+import { useFinancialYearRecordAccess } from "../../hooks/useFinancialYearRecordAccess";
 
 // ── Module-level cache ──
 let _receiptCache = null;
@@ -213,6 +215,12 @@ const GeneratedCashReceipt = () => {
   const [toDate, setToDate] = useState("");
   const [activeModal, setActiveModal] = useState(null); // "today" | "filtered" | null
   const navigate = useNavigate();
+  const {
+    config,
+    ready,
+    loading: fyLoading,
+    canEdit,
+  } = useFinancialYearRecordAccess();
 
   const fetchReceipts = async (force = false) => {
     if (_receiptCache && !force) {
@@ -296,13 +304,26 @@ const GeneratedCashReceipt = () => {
     {
       key: "actions",
       label: "Actions",
-      render: (_, row) => (
-        <button
-          onClick={() => navigate(`/cash-receipt/${row.id}`)}
-          className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm transition">
-          Edit
-        </button>
-      ),
+      render: (_, row) =>
+        canEdit(row.rawDate) ? (
+          <button
+            onClick={() => {
+              if (!canEdit(row.rawDate)) {
+                showToast("This receipt is locked for editing", "error");
+                return;
+              }
+              navigate(`/cash-receipt/${row.id}`);
+            }}
+            className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-sm transition">
+            Edit
+          </button>
+        ) : (
+          <span
+            className="inline-flex items-center gap-1 text-sm text-zinc-500"
+            title="Only receipts in the active financial year can be edited">
+            <FiLock size={14} /> {fyLoading ? "Checking..." : "Locked"}
+          </span>
+        ),
     },
   ];
 
@@ -362,6 +383,14 @@ const GeneratedCashReceipt = () => {
             Refresh
           </button>
         </div>
+      </div>
+
+      <div className="rounded border border-zinc-300 bg-zinc-50 p-3 text-sm">
+        {fyLoading
+          ? "Checking financial year permissions..."
+          : ready
+            ? `Active Financial Year: ${config.financialYear}. Only receipts within this year can be edited.`
+            : "Financial year configuration unavailable. Editing is disabled."}
       </div>
 
       {/* ── Stats + Date Filter ── */}

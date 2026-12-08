@@ -1,3 +1,4 @@
+import { useFinancialYearRecordAccess } from "../../hooks/useFinancialYearRecordAccess";
 import React, { useEffect, useMemo, useState } from "react";
 import DataTable from "../../components/DataTable/DataTable";
 import { getAllChallans, deleteChallan } from "../../api/challan.api";
@@ -508,6 +509,7 @@ const GeneratedChallans = () => {
   const [challanToDelete, setChallanToDelete] = useState(null);
   const [deleting, setDeleting] = useState(false);
   const navigate = useNavigate();
+  const { config, ready, canEdit, canDelete } = useFinancialYearRecordAccess();
 
   const fetchChallans = async (force = false) => {
     if (_challanCache && !force) {
@@ -568,9 +570,22 @@ const GeneratedChallans = () => {
     setToDate("");
   };
 
+  useEffect(() => {
+    if (challanToDelete && !canDelete(challanToDelete.challanDate) && !deleting)
+      setChallanToDelete(null);
+  }, [config, ready, challanToDelete, deleting]);
+
   // ── Delete handling ──
   const handleDeleteConfirm = async () => {
-    if (!challanToDelete) return;
+    if (!challanToDelete || deleting) return;
+    if (!canDelete(challanToDelete.challanDate)) {
+      showToast(
+        "This challan is locked by the financial year configuration",
+        "error",
+      );
+      setChallanToDelete(null);
+      return;
+    }
     setDeleting(true);
     try {
       const res = await deleteChallan(challanToDelete.id);
@@ -604,21 +619,32 @@ const GeneratedChallans = () => {
     {
       key: "action",
       label: "Action",
-      render: (_, row) => (
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => navigate(`/challan/${row.id}`)}
-            className="px-3 py-1 bg-blue-600 text-white rounded text-sm">
-            Edit
-          </button>
-          <button
-            onClick={() => setChallanToDelete(row)}
-            title="Delete challan"
-            className="flex items-center justify-center w-8 h-8 rounded border border-red-200 text-red-600 hover:bg-red-50 transition">
-            <LuTrash2 size={14} />
-          </button>
-        </div>
-      ),
+      render: (_, row) =>
+        !canEdit(row.challanDate) ? (
+          <span
+            className="text-xs text-zinc-500"
+            title="Outside active financial year or configuration unavailable">
+            🔒 Locked
+          </span>
+        ) : (
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => {
+                if (canEdit(row.challanDate)) navigate(`/challan/${row.id}`);
+              }}
+              className="px-3 py-1 bg-blue-600 text-white rounded text-sm">
+              Edit
+            </button>
+            <button
+              onClick={() => {
+                if (canDelete(row.challanDate)) setChallanToDelete(row);
+              }}
+              title="Delete challan"
+              className="flex items-center justify-center w-8 h-8 rounded border border-red-200 text-red-600 hover:bg-red-50 transition">
+              <LuTrash2 size={14} />
+            </button>
+          </div>
+        ),
     },
   ];
 
@@ -661,6 +687,11 @@ const GeneratedChallans = () => {
         </button>
       </div>
 
+      <div className="rounded border border-zinc-300 bg-zinc-50 p-3 text-sm">
+        {ready
+          ? `Active Financial Year: ${config.financialYear}. Only records in this year can be edited or deleted.`
+          : "Financial year configuration unavailable or loading. All modifications are locked."}
+      </div>
       {/* ── Stats + Date Filter ── */}
       <div className="flex flex-wrap items-end gap-4">
         <StatCard
@@ -737,7 +768,7 @@ const GeneratedChallans = () => {
         />
       )}
 
-      {challanToDelete && (
+      {challanToDelete && canDelete(challanToDelete.challanDate) && (
         <DeleteConfirmModal
           challan={challanToDelete}
           deleting={deleting}

@@ -139,6 +139,21 @@ export const menuItems = [
   {
     id: nanoid(),
     type: "dropdown",
+    label: "Management",
+    key: "management",
+    roles: ["ADMIN"],
+    children: [
+      {
+        id: nanoid(),
+        label: "Financial-Year",
+        to: "/financial-year",
+        icon: <FiSettings />,
+      },
+    ],
+  },
+  {
+    id: nanoid(),
+    type: "dropdown",
     label: "Receipt-Reports",
     key: "challans",
     roles: ["CASHIER"],
@@ -225,6 +240,7 @@ const Sidebar = () => {
     reports: false,
     challans: false,
     expenditures: false,
+    management: false,
   });
   const { user, role } = useAuth();
 

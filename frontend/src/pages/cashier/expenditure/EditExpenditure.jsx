@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import toast from "react-hot-toast";
 
@@ -20,62 +20,113 @@ import {
 
 import { prefillHierarchyOnce } from "../../../utils/expenditureHierarchyPrefill";
 
-const EditExpenditure = () => {
+const EditExpenditureRecord = () => {
   const { id } = useParams();
   const navigate = useNavigate();
 
   const form = useExpenditureForm();
   const { watch } = form;
 
-  // 🔑 Head hierarchy hook
+  const [original, setOriginal] = useState(null);
+  const [isLoading, setIsLoading] = useState(true);
+
   const hierarchy = useHeadHierarchy(watch("sector"));
 
-  // 🔢 Calculations (gross, net, etc.)
   useExpenditureCalculations(form);
 
-  // 🧠 Run-once guard
-  const initializedRef = useRef(false);
-
   useEffect(() => {
-    if (!id || initializedRef.current) return;
+    let cancelled = false;
 
     const load = async () => {
       try {
+        setIsLoading(true);
+
         const res = await getExpenditureById(id);
 
-        // 1️⃣ Map backend → form shape
-        const mapped = mapBackendToForm(res.data);
+        // Support wrapped and unwrapped API responses
+        const data = res.data.data ?? res.data;
 
-        // 2️⃣ Reset form
+        const mapped = mapBackendToForm(data);
+
+        if (cancelled) return;
+
+        // Restore the selected month
+        mapped.month = mapped.voucherDate?.slice(5, 7) || "";
+
+        // Store original values separately
+        setOriginal({ ...mapped });
+
+        // Populate the form
         form.reset(mapped);
 
-        // 3️⃣ Prefill hierarchy safely (awaited)
-        await prefillHierarchyOnce(res.data, form, hierarchy);
+        // Populate account head hierarchy
+        await prefillHierarchyOnce(data, form, hierarchy);
+      } catch (error) {
+        if (cancelled) return;
 
-        initializedRef.current = true;
-      } catch (err) {
-        console.error("Failed to load expenditure", err);
+        console.error("Failed to load expenditure", error);
+
         toast.error("Failed to load expenditure");
+
         navigate("/generated-expenditure");
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       }
     };
 
-    load();
-  }, [id]); // ⚠️ IMPORTANT: only depend on id
+    if (id) load();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id]);
 
   const onSubmit = async (data) => {
     try {
       const payload = transformDataForBackend(data);
+
       await updateExpenditure(id, payload);
+
       toast.success("Expenditure updated successfully");
+
       navigate("/generated-expenditure");
-    } catch (err) {
-      console.error(err);
-      toast.error("Failed to update expenditure");
+    } catch (error) {
+      console.error(error);
+
+      toast.error(
+        error.response?.data?.message || "Failed to update expenditure",
+      );
     }
   };
 
-  return <ExpenditureForm form={form} mode="edit" onSubmit={onSubmit} />;
+  if (isLoading) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3">
+        <div className="w-10 h-10 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" />
+
+        <p className="text-sm text-zinc-500">Loading expenditure...</p>
+      </div>
+    );
+  }
+
+  return (
+    <ExpenditureForm
+      form={form}
+      mode="edit"
+      original={original}
+      onSubmit={onSubmit}
+    />
+  );
+};
+
+// Prevent previous record state from being reused
+// when navigating between expenditure IDs.
+const EditExpenditure = () => {
+  const { id } = useParams();
+
+  return <EditExpenditureRecord key={id} />;
 };
 
 export default EditExpenditure;

@@ -151,10 +151,6 @@ const COUNCIL_REVENUE_RECEIPT_EXCLUDED_HEADS = [661, 662, 663, 664, 8443];
 // ─────────────────────────────────────────────────────────────
 
 // 1. Total Revenue Receipts
-// STATE:   challan (challanType STATE) + stateChallan (majorHead 2011–3999)
-// COUNCIL: challan (challanType COUNCIL), EXCLUDING majorHead 661/662/663/664
-//          + challanFromBill (amountType in council revenue list, sector in [COUNCIL, STATE])
-// 1. Total Revenue Receipts
 //
 // STATE:
 //   challan (challanType STATE)
@@ -961,9 +957,8 @@ const getSecurityDepositsRefunded = async (sector, dateRange) => {
 
 // 31. Opening Cash Balance — kept for backward compatibility / other callers.
 // NOTE: getStatement1Data no longer uses this to populate the statement's
-// Opening Balance (Cash) row — see the roll-forward logic added below,
-// which derives Opening Balance from the previous period's Closing Cash
-// Balance instead. This function itself is unchanged.
+// Opening Balance (Cash) row — Opening Balance is derived from the previous
+// period's Closing Cash Balance instead. This function itself is unchanged.
 const getOpeningCashBalance = async (sector, openingYear) => {
     const isConsolidated = !sector || sector === "CONSOLIDATED";
 
@@ -982,10 +977,9 @@ const getOpeningCashBalance = async (sector, openingYear) => {
 
 // 34. Closing Cash Balance — unchanged, not part of this scope.
 // NOTE: this is a pure sum-over-range helper (net movement inside
-// `dateRange`), not a true running balance. getStatement1Data's
-// roll-forward logic passes it a cumulative "upto" range (lte only, no
-// gte) when it needs the true balance as of a given date — see
-// getUptoDateRange above and its usage below.
+// `dateRange`), not a true running balance. The period-column builder
+// below passes it a cumulative "upto" range (lte only, no gte) when it
+// needs the true balance as of a given date — see getUptoDateRange above.
 const getClosingCashBalance = async (sector, dateRange) => {
     const isConsolidated = !sector || sector === "CONSOLIDATED";
 
@@ -1028,10 +1022,8 @@ const getClosingCashBalance = async (sector, dateRange) => {
 // is a pure sum over cashReceipt/challan). Until closing balances are
 // persisted per period (see discussion — a StatementPeriodClosing-style
 // table keyed by statementName/sector/period), this seeds the
-// receipt-side Treasury Balance with a fixed amount, shown identically
-// for BOTH the previous and current columns — EXCEPT for CONSOLIDATED's
-// current-year column, which is overridden further below in
-// getStatement1Data per a different, disbursement-derived formula.
+// Treasury Balance of the BASE financial year column (see
+// BASE_FY_START_YEAR below). Later years roll forward from it.
 //
 // Deliberately NOT a live DB lookup: this value originated from challan
 // KAAC-27-1615's amount at the time it was captured, but is hardcoded
@@ -1113,16 +1105,13 @@ const buildColumn = ({
     // Feeds ONLY treasuryBalanceReceiptSide — independent of
     // prevTreasuryBalance/carryForwardTreasuryBalance, which remain
     // disbursement-side-only. Used to seed the receipt-side Treasury
-    // Balance from a known bootstrap value (e.g. a specific challan), OR
-    // from the CONSOLIDATED current-column derived-from-disbursement
-    // value computed in getStatement1Data.
+    // Balance from a known bootstrap value, OR from the CONSOLIDATED
+    // derived-from-previous-column value.
     receiptSideTreasuryBalance = 0,
-    // NEW — CONSOLIDATED-only, current-column-only adjustment folded into
-    // Treasury Balance as Cash Book (DISBURSEMENT side). Equal to
-    // closingBalanceDiff = prevClosingCashBalance - currClosingCashBalance,
-    // computed once in getStatement1Data and passed in here. The previous
-    // column always leaves this at its default of 0 — "previous year no
-    // changes required" per spec.
+    // CONSOLIDATED-only adjustment folded into Treasury Balance as Cash
+    // Book (DISBURSEMENT side). Equal to
+    // closingBalanceDiff = prevClosingCashBalance - currClosingCashBalance.
+    // The base-year column always leaves this at its default of 0.
     treasuryBalanceDisbursementAdjustment = 0,
 }) => {
     // ── Part I: Revenue ──────────────────────────────────────
@@ -1229,6 +1218,196 @@ const buildColumn = ({
 };
 
 // ─────────────────────────────────────────────────────────────
+// PERIOD COLUMN BUILDER (roll-forward chain)
+//
+// A column for a given period is ALWAYS computed the same way no matter
+// whether it is shown as the "current" or the "previous" column of a
+// statement. That is what guarantees that e.g. the 2025-26 column shown
+// as "previous" in the 2026-27 statement is identical to the 2025-26
+// column shown as "current" in the 2025-26 statement.
+//
+//   • BASE column (financial year starting on/before BASE_FY_START_YEAR,
+//     or no `from` given):
+//       - Opening Cash = Closing Cash = cumulative cash balance at end of
+//         the period
+//       - Treasury Balance receipt side = frozen bootstrap
+//       - Treasury Balance disbursement side = (receipts - disbursements)
+//         + frozen bootstrap
+//       - no CONSOLIDATED adjustments
+//
+//   • ROLLED column (every later financial year) — built from the column
+//     of the year before it:
+//       - Opening Cash = previous column's Closing Cash
+//       - Closing Cash = cumulative cash balance at end of this period
+//       - CONSOLIDATED only: closingBalanceDiff = prevClosing - currClosing
+//           diff > 0 → added to Other Deposits (disbursement side)
+//           diff < 0 → abs(diff) added to Other Recoveries (receipt side)
+//         and the same diff is added to Treasury Balance (disbursement side)
+//       - Treasury Balance disbursement side carries forward the previous
+//         column's disbursement-side Treasury Balance
+//       - Treasury Balance receipt side:
+//           CONSOLIDATED → previous column's disbursement-side Treasury Balance
+//           STATE/COUNCIL → frozen bootstrap
+// ─────────────────────────────────────────────────────────────
+
+// First financial year (by start year, April–March) that is built as a BASE
+// column. 2024 => FY 2024-25 is the base; FY 2025-26 onward is rolled
+// forward from it.
+const BASE_FY_START_YEAR = 2024;
+
+// "2025-04-01" -> 2025, "2026-01-15" -> 2025, invalid/empty -> null
+const getFyStartYear = (dateStr) => {
+    if (!dateStr) return null;
+    const s = String(dateStr);
+    const year = Number(s.slice(0, 4));
+    const month = Number(s.slice(5, 7));
+    if (!year || !month) return null;
+    return month >= 4 ? year : year - 1;
+};
+
+// All raw figures for ONE period (same getters / same filters as before).
+const fetchPeriodValues = async (sector, from, to) => {
+    const dateRange = getDateRangeFromParams(from, to);
+
+    const [
+        revenueReceipts,
+        revenueExpenditure,
+        capitalReceipts,
+        capitalExpenditure,
+        loanStateGovt,
+        loanOtherSources,
+        recoveriesLoans,
+        recoveriesAdvances,
+        loanRepayGovt,
+        loanRepayOther,
+        disbursementLoans,
+        disbursementAdvances,
+        taxesDeducted,
+        securityDeducted,
+        otherRecoveries,
+        securityRefunded,
+        otherDeposits,
+        closingCashBalance,
+    ] = await Promise.all([
+        getTotalRevenueReceipts(sector, dateRange),
+        getTotalRevenueExpenditure(sector, dateRange),
+        getTotalCapitalReceipts(sector, dateRange),
+        getTotalCapitalExpenditure(sector, dateRange),
+        getLoanFromStateGovt(sector, dateRange),
+        getLoanFromOtherSources(sector, dateRange),
+        getRecoveriesOfLoans(sector, dateRange),
+        getRecoveriesOfAdvances(sector, dateRange),
+        getLoanRepayGovt(sector, dateRange),
+        getLoanRepayOther(sector, dateRange),
+        getDisbursementOfLoans(sector, dateRange),
+        getDisbursementOfAdvances(sector, dateRange),
+        getTaxesDeducted(sector, dateRange),
+        getSecurityDepositsDeducted(sector, dateRange),
+        getOtherRecoveries(sector, dateRange),
+        getSecurityDepositsRefunded(sector, dateRange),
+        getOtherDeposits(sector, dateRange),
+        // Cumulative balance as of the END of this period (lte only, no
+        // gte) — the TRUE running balance, not just this period's movement.
+        getClosingCashBalance(sector, getUptoDateRange(to)),
+    ]);
+
+    return {
+        revenueReceipts,
+        revenueExpenditure,
+        capitalReceipts,
+        capitalExpenditure,
+        loanStateGovt,
+        loanOtherSources,
+        recoveriesLoans,
+        recoveriesAdvances,
+        loanRepayGovt,
+        loanRepayOther,
+        disbursementLoans,
+        disbursementAdvances,
+        taxesDeducted,
+        securityDeducted,
+        otherRecoveries,
+        securityRefunded,
+        otherDeposits,
+        closingCashBalance,
+    };
+};
+
+// `knownPrevColumn` (optional): the already-built column of the year
+// before this one. When omitted, it is built recursively (unless this is
+// a BASE period).
+const buildPeriodColumn = async (sector, from, to, knownPrevColumn = null) => {
+    const isConsolidatedRequest = !sector || sector === "CONSOLIDATED";
+
+    const [values, treasuryBalanceReceiptBootstrap] = await Promise.all([
+        fetchPeriodValues(sector, from, to),
+        getTreasuryBalanceReceiptBootstrap(),
+    ]);
+
+    let prevColumn = knownPrevColumn;
+
+    if (!prevColumn) {
+        const startYear = getFyStartYear(from);
+        const isBase = startYear === null || startYear <= BASE_FY_START_YEAR;
+
+        if (!isBase) {
+            prevColumn = await buildPeriodColumn(
+                sector,
+                shiftYear(from, -1),
+                shiftYear(to, -1)
+            );
+        }
+    }
+
+    // ── BASE column ─────────────────────────────────────────
+    if (!prevColumn) {
+        return buildColumn({
+            ...values,
+            openingCashBalance: values.closingCashBalance,
+            closingCashBalance: values.closingCashBalance,
+            prevTreasuryBalance: 0,
+            carryForwardTreasuryBalance: treasuryBalanceReceiptBootstrap,
+            receiptSideTreasuryBalance: treasuryBalanceReceiptBootstrap,
+        });
+    }
+
+    // ── ROLLED column ───────────────────────────────────────
+    const prevClosingCashBalance = prevColumn.closingCashBalance;
+    const currClosingCashBalance = values.closingCashBalance;
+
+    let adjustedOtherDeposits = values.otherDeposits;
+    let adjustedOtherRecoveries = values.otherRecoveries;
+    let closingBalanceDiff = 0;
+
+    if (isConsolidatedRequest) {
+        closingBalanceDiff = prevClosingCashBalance - currClosingCashBalance;
+
+        if (closingBalanceDiff > 0) {
+            adjustedOtherDeposits = values.otherDeposits + closingBalanceDiff;
+        } else if (closingBalanceDiff < 0) {
+            adjustedOtherRecoveries =
+                values.otherRecoveries + Math.abs(closingBalanceDiff);
+        }
+    }
+
+    return buildColumn({
+        ...values,
+        otherRecoveries: adjustedOtherRecoveries,
+        otherDeposits: adjustedOtherDeposits,
+        openingCashBalance: prevClosingCashBalance,
+        closingCashBalance: currClosingCashBalance,
+        prevTreasuryBalance: 0,
+        carryForwardTreasuryBalance: prevColumn.treasuryBalanceDisbursementSide,
+        receiptSideTreasuryBalance: isConsolidatedRequest
+            ? prevColumn.treasuryBalanceDisbursementSide
+            : treasuryBalanceReceiptBootstrap,
+        treasuryBalanceDisbursementAdjustment: isConsolidatedRequest
+            ? closingBalanceDiff
+            : 0,
+    });
+};
+
+// ─────────────────────────────────────────────────────────────
 // MAIN SERVICE FUNCTION
 // ─────────────────────────────────────────────────────────────
 
@@ -1240,337 +1419,33 @@ export const getStatement1Data = async (sector, from, to) => {
 
         const currentDateRange = getDateRangeFromParams(from, to);
 
-        // Best-effort year for the opening-balance lookup — see comment
-        // on getOpeningCashBalance above.
-        const openingYear = from ? new Date(from).getFullYear() : null;
-
         // Previous period = same from/to window, shifted back one year.
         // Every condition (sector rules, majorHead filters, etc.) stays
         // identical — only the date range moves.
         const previousFrom = shiftYear(from, -1);
         const previousTo = shiftYear(to, -1);
         const previousDateRange = getDateRangeFromParams(previousFrom, previousTo);
-        const previousOpeningYear = previousFrom ? new Date(previousFrom).getFullYear() : null;
 
-        const [
-            currRevenueReceipts,
-            currRevenueExpenditure,
-            currCapitalReceipts,
-            currCapitalExpenditure,
-            currLoanStateGovt,
-            currLoanOtherSources,
-            currRecoveriesLoans,
-            currRecoveriesAdvances,
-            currLoanRepayGovt,
-            currLoanRepayOther,
-            currDisbursementLoans,
-            currDisbursementAdvances,
-            currTaxesDeducted,
-            currSecurityDeducted,
-            currOtherRecoveries,
-            currSecurityRefunded,
-            currOtherDeposits,
-            currOpeningCashBalance,
-            currClosingCashBalance,
-        ] = await Promise.all([
-            getTotalRevenueReceipts(sector, currentDateRange),
-            getTotalRevenueExpenditure(sector, currentDateRange),
-            getTotalCapitalReceipts(sector, currentDateRange),
-            getTotalCapitalExpenditure(sector, currentDateRange),
-            getLoanFromStateGovt(sector, currentDateRange),
-            getLoanFromOtherSources(sector, currentDateRange),
-            getRecoveriesOfLoans(sector, currentDateRange),
-            getRecoveriesOfAdvances(sector, currentDateRange),
-            getLoanRepayGovt(sector, currentDateRange),
-            getLoanRepayOther(sector, currentDateRange),
-            getDisbursementOfLoans(sector, currentDateRange),
-            getDisbursementOfAdvances(sector, currentDateRange),
-            getTaxesDeducted(sector, currentDateRange),
-            getSecurityDepositsDeducted(sector, currentDateRange),
-            getOtherRecoveries(sector, currentDateRange),
-            getSecurityDepositsRefunded(sector, currentDateRange),
-            getOtherDeposits(sector, currentDateRange),
-            getOpeningCashBalance(sector, openingYear),
-            // Cumulative balance as of the END of the current period (lte
-            // only, no gte) — see getUptoDateRange. This is what makes the
-            // roll-forward below carry the TRUE running balance instead of
-            // just this single year's net movement.
-            (async () => {
-                const val = await getClosingCashBalance(sector, getUptoDateRange(to));
-                return val;
-            })(),
-        ]);
-
-        const [
-            prevRevenueReceipts,
-            prevRevenueExpenditure,
-            prevCapitalReceipts,
-            prevCapitalExpenditure,
-            prevLoanStateGovt,
-            prevLoanOtherSources,
-            prevRecoveriesLoans,
-            prevRecoveriesAdvances,
-            prevLoanRepayGovt,
-            prevLoanRepayOther,
-            prevDisbursementLoans,
-            prevDisbursementAdvances,
-            prevTaxesDeducted,
-            prevSecurityDeducted,
-            prevOtherRecoveries,
-            prevSecurityRefunded,
-            prevOtherDeposits,
-            prevOpeningCashBalance,
-            prevClosingCashBalance,
-        ] = await Promise.all([
-            getTotalRevenueReceipts(sector, previousDateRange),
-            getTotalRevenueExpenditure(sector, previousDateRange),
-            getTotalCapitalReceipts(sector, previousDateRange),
-            getTotalCapitalExpenditure(sector, previousDateRange),
-            getLoanFromStateGovt(sector, previousDateRange),
-            getLoanFromOtherSources(sector, previousDateRange),
-            getRecoveriesOfLoans(sector, previousDateRange),
-            getRecoveriesOfAdvances(sector, previousDateRange),
-            getLoanRepayGovt(sector, previousDateRange),
-            getLoanRepayOther(sector, previousDateRange),
-            getDisbursementOfLoans(sector, previousDateRange),
-            getDisbursementOfAdvances(sector, previousDateRange),
-            getTaxesDeducted(sector, previousDateRange),
-            getSecurityDepositsDeducted(sector, previousDateRange),
-            getOtherRecoveries(sector, previousDateRange),
-            getSecurityDepositsRefunded(sector, previousDateRange),
-            getOtherDeposits(sector, previousDateRange),
-            getOpeningCashBalance(sector, previousOpeningYear),
-            // Cumulative balance as of the END of the previous period (lte
-            // only, no gte) — the TRUE running closing balance for that FY,
-            // not just that FY's own net movement.
-            (async () => {
-                const val = await getClosingCashBalance(sector, getUptoDateRange(previousTo));
-                return val;
-            })(),
-        ]);
-
-        // ── Opening / Closing Cash Balance roll-forward ────────────────
-        // prevClosingCashBalance and currClosingCashBalance are now both
-        // CUMULATIVE (computed with an "upto" lte-only range — see
-        // getUptoDateRange), so they already represent the true running
-        // balance as of previousTo/`to` — no further chaining/addition
-        // needed.
-        //
-        // Opening Balance (Cash) row:
-        //   - Previous Year column AND Current Year column both show the
-        //     cumulative balance as of the end of the previous period
-        //     (prevClosingCashBalance).
-        // Closing Balance (Cash) row:
-        //   - Previous Year column shows that same cumulative balance
-        //     (prevClosingCashBalance) — previous column's opening equals
-        //     its own closing by this statement's convention.
-        //   - Current Year column shows the cumulative balance as of the
-        //     end of the CURRENT period (currClosingCashBalance), which
-        //     already includes everything up to and including this year.
-        const rolledOpeningCashBalance = prevClosingCashBalance;
-        const rolledPrevClosingCashBalance = prevClosingCashBalance;
-        const rolledCurrClosingCashBalance = currClosingCashBalance;
-
-        // Receipt-side Treasury Balance bootstrap — same value shown for
-        // both columns by default (overridden for CONSOLIDATED's current
-        // column further below).
-        const treasuryBalanceReceiptBootstrap = await getTreasuryBalanceReceiptBootstrap();
-
-        // CONSOLIDATED-only request flag — declared here (before the
-        // column builds) since it now also gates the Other
-        // Recoveries/Other Deposits adjustment below, not just the
-        // Treasury Balance receipt-side override further down.
         const isConsolidatedRequest = !sector || sector === "CONSOLIDATED";
 
-        // ── CONSOLIDATED-only: Other Recoveries / Other Deposits adjustment ──
-        // Current year column only. Bumped by the year-over-year closing
-        // cash balance diff:
-        //   closingBalanceDiff = previous FY closing cash - current FY closing cash
-        //   diff > 0  -> add diff to Other Deposits (disbursement side)
-        //   diff < 0  -> add abs(diff) to Other Recoveries (receipt side)
-        //   diff == 0 -> no adjustment either way
-        // Computed fresh from the already-rolled closing balances each
-        // time, so this keeps working correctly for future years without
-        // further code changes — "current" and "previous" just shift
-        // forward automatically. STATE-only/COUNCIL-only requests and the
-        // previous column are untouched (adjustedCurr* fall back to the
-        // plain fetched values).
-        //
-        // closingBalanceDiff is also reused below, unchanged, to bump the
-        // current column's Treasury Balance as Cash Book (disbursement
-        // side) by the same amount — "applied in two places per spec,
-        // computed once here."
-        let adjustedCurrOtherDeposits = currOtherDeposits;
-        let adjustedCurrOtherRecoveries = currOtherRecoveries;
-        let closingBalanceDiff = 0;
+        // Previous column — built by the same chain logic as any other
+        // period, so it always matches what that year shows as "current".
+        const prevColumn = await buildPeriodColumn(sector, previousFrom, previousTo);
 
-
-        if (isConsolidatedRequest) {
-            closingBalanceDiff = rolledPrevClosingCashBalance - rolledCurrClosingCashBalance;
-
-           
-
-            if (closingBalanceDiff > 0) {
-                adjustedCurrOtherDeposits = currOtherDeposits + closingBalanceDiff;
-                console.log(
-                    `[OtherRecoveries/Deposits adjustment] diff>0 -> adjustedCurrOtherDeposits=${adjustedCurrOtherDeposits}`
-                );
-            } else if (closingBalanceDiff < 0) {
-                adjustedCurrOtherRecoveries = currOtherRecoveries + Math.abs(closingBalanceDiff);
-                console.log(
-                    `[OtherRecoveries/Deposits adjustment] diff<0 -> adjustedCurrOtherRecoveries=${adjustedCurrOtherRecoveries}`
-                );
-            } else {
-                console.log(`[OtherRecoveries/Deposits adjustment] diff===0 -> no adjustment`);
-            }
-        }
-
-        const prevColumn = buildColumn({
-            revenueReceipts: prevRevenueReceipts,
-            revenueExpenditure: prevRevenueExpenditure,
-            capitalReceipts: prevCapitalReceipts,
-            capitalExpenditure: prevCapitalExpenditure,
-            loanStateGovt: prevLoanStateGovt,
-            loanOtherSources: prevLoanOtherSources,
-            recoveriesLoans: prevRecoveriesLoans,
-            recoveriesAdvances: prevRecoveriesAdvances,
-            loanRepayGovt: prevLoanRepayGovt,
-            loanRepayOther: prevLoanRepayOther,
-            disbursementLoans: prevDisbursementLoans,
-            disbursementAdvances: prevDisbursementAdvances,
-            taxesDeducted: prevTaxesDeducted,
-            securityDeducted: prevSecurityDeducted,
-            otherRecoveries: prevOtherRecoveries,
-            securityRefunded: prevSecurityRefunded,
-            otherDeposits: prevOtherDeposits,
-            openingCashBalance: rolledOpeningCashBalance,
-            closingCashBalance: rolledPrevClosingCashBalance,
-            prevTreasuryBalance: 0,
-            // The previous column's own disbursement-side Treasury Balance
-            // must ALSO include the bootstrap amount (from challan
-            // KAAC-27-1615, frozen — see TREASURY_BALANCE_RECEIPT_BOOTSTRAP_AMOUNT),
-            // not just the receipt side. Without this, the current column's
-            // carry-forward (below) silently missed it too, since it just
-            // rolls forward whatever prevColumn.treasuryBalanceDisbursementSide
-            // computed to.
-            carryForwardTreasuryBalance: treasuryBalanceReceiptBootstrap,
-            receiptSideTreasuryBalance: treasuryBalanceReceiptBootstrap,
-            // Previous year: no changes required — left at its default (0).
-        });
-
-        // Initial pass for the current column — uses the same frozen
-        // bootstrap for receiptSideTreasuryBalance as prevColumn. For
-        // CONSOLIDATED requests this gets overridden below with a
-        // disbursement-derived value; for STATE/COUNCIL-only requests
-        // this initial build IS the final currColumn.
-        let currColumn = buildColumn({
-            revenueReceipts: currRevenueReceipts,
-            revenueExpenditure: currRevenueExpenditure,
-            capitalReceipts: currCapitalReceipts,
-            capitalExpenditure: currCapitalExpenditure,
-            loanStateGovt: currLoanStateGovt,
-            loanOtherSources: currLoanOtherSources,
-            recoveriesLoans: currRecoveriesLoans,
-            recoveriesAdvances: currRecoveriesAdvances,
-            loanRepayGovt: currLoanRepayGovt,
-            loanRepayOther: currLoanRepayOther,
-            disbursementLoans: currDisbursementLoans,
-            disbursementAdvances: currDisbursementAdvances,
-            taxesDeducted: currTaxesDeducted,
-            securityDeducted: currSecurityDeducted,
-            otherRecoveries: adjustedCurrOtherRecoveries,
-            securityRefunded: currSecurityRefunded,
-            otherDeposits: adjustedCurrOtherDeposits,
-            openingCashBalance: rolledOpeningCashBalance,
-            closingCashBalance: rolledCurrClosingCashBalance,
-            prevTreasuryBalance: 0,
-            // Rolls the previous column's own Treasury Balance (disbursement
-            // side) into the current column's — e.g. 3066841548.00 (previous)
-            // + -30360825.00 (current's own) = 3036480723.00 shown as the
-            // current column's Treasury Balance as Cash Book (disbursement side).
-            carryForwardTreasuryBalance: prevColumn.treasuryBalanceDisbursementSide,
-            receiptSideTreasuryBalance: treasuryBalanceReceiptBootstrap,
-            // CONSOLIDATED-only, current column only: fold the same
-            // closingBalanceDiff used for Other Recoveries/Other Deposits
-            // above into the Treasury Balance (disbursement side) too.
-            // STATE-only/COUNCIL-only requests keep this at 0.
-            treasuryBalanceDisbursementAdjustment: isConsolidatedRequest ? closingBalanceDiff : 0,
-        });
-
-        console.log(
-            `[currColumn initial build] otherRecoveries(passed)=${adjustedCurrOtherRecoveries} otherDeposits(passed)=${adjustedCurrOtherDeposits} closingBalanceDiff=${closingBalanceDiff} -> result: otherRecoveries=${currColumn.otherRecoveries} otherDeposits=${currColumn.otherDeposits} totalDisbursementPart2=${currColumn.totalDisbursementPart2} treasuryBalanceDisbursementSide=${currColumn.treasuryBalanceDisbursementSide}`
-        );
-
-        // ── CONSOLIDATED-only override ──────────────────────────────────
-        // Current column's receipt-side Treasury Balance as Cash Book is
-        // NOT the frozen bootstrap here — it now just mirrors the PREVIOUS
-        // column's own disbursement-side Treasury Balance as Cash Book
-        // (prevColumn.treasuryBalanceDisbursementSide), e.g. 3066841548.00.
-        //
-        //   treasuryBalanceReceiptSide (current, CONSOLIDATED only)
-        //     = prevColumn.treasuryBalanceDisbursementSide
-        //
-        // This only changes the CURRENT year column, and only for
-        // CONSOLIDATED (sector undefined/null/"CONSOLIDATED") — STATE-only
-        // and COUNCIL-only requests, and the PREVIOUS column, keep using
-        // the frozen bootstrap as built above ("previous year keep as it
-        // is").
-        if (isConsolidatedRequest) {
-            const derivedReceiptSideTreasuryBalance =
-                prevColumn.treasuryBalanceDisbursementSide;
-
-            currColumn = buildColumn({
-                revenueReceipts: currRevenueReceipts,
-                revenueExpenditure: currRevenueExpenditure,
-                capitalReceipts: currCapitalReceipts,
-                capitalExpenditure: currCapitalExpenditure,
-                loanStateGovt: currLoanStateGovt,
-                loanOtherSources: currLoanOtherSources,
-                recoveriesLoans: currRecoveriesLoans,
-                recoveriesAdvances: currRecoveriesAdvances,
-                loanRepayGovt: currLoanRepayGovt,
-                loanRepayOther: currLoanRepayOther,
-                disbursementLoans: currDisbursementLoans,
-                disbursementAdvances: currDisbursementAdvances,
-                taxesDeducted: currTaxesDeducted,
-                securityDeducted: currSecurityDeducted,
-                otherRecoveries: adjustedCurrOtherRecoveries,
-                securityRefunded: currSecurityRefunded,
-                otherDeposits: adjustedCurrOtherDeposits,
-                openingCashBalance: rolledOpeningCashBalance,
-                closingCashBalance: rolledCurrClosingCashBalance,
-                prevTreasuryBalance: 0,
-                carryForwardTreasuryBalance: prevColumn.treasuryBalanceDisbursementSide,
-                receiptSideTreasuryBalance: derivedReceiptSideTreasuryBalance,
-                // Keep the same closingBalanceDiff adjustment in the
-                // disbursement side on the rebuild too, so the rebuilt
-                // currColumn stays internally consistent with the value
-                // that fed derivedReceiptSideTreasuryBalance above.
-                treasuryBalanceDisbursementAdjustment: closingBalanceDiff,
-            });
-
-            console.log(
-                `[currColumn CONSOLIDATED override rebuild] derivedReceiptSideTreasuryBalance=${derivedReceiptSideTreasuryBalance} (= prevColumn.treasuryBalanceDisbursementSide) closingBalanceDiff=${closingBalanceDiff} -> final: otherRecoveries=${currColumn.otherRecoveries} otherDeposits=${currColumn.otherDeposits} totalDisbursementPart2=${currColumn.totalDisbursementPart2} totalDisbursements=${currColumn.totalDisbursements} treasuryBalanceReceiptSide=${currColumn.treasuryBalanceReceiptSide} treasuryBalanceDisbursementSide=${currColumn.treasuryBalanceDisbursementSide} grandTotalReceipt=${currColumn.grandTotalReceipt} grandTotalDisbursement=${currColumn.grandTotalDisbursement}`
-            );
-        }
+        // Current column — rolled forward from the previous column.
+        const currColumn = await buildPeriodColumn(sector, from, to, prevColumn);
 
         const fmt = (n) => Number(n ?? 0).toFixed(2);
         const pair = (key) => [fmt(prevColumn[key]), fmt(currColumn[key])];
-
-        console.log(
-            `[getStatement1Data RESPONSE] otherRecoveries=${JSON.stringify(pair("otherRecoveries"))} otherDeposits=${JSON.stringify(pair("otherDeposits"))} closingCashBalance=${JSON.stringify(pair("closingCashBalance"))} treasuryBalanceDisbursementSide=${JSON.stringify(pair("treasuryBalanceDisbursementSide"))} grandTotalDisbursement=${JSON.stringify(pair("grandTotalDisbursement"))}`
-        );
 
         // ── Sector breakdown — CONSOLIDATED only ──────────────────
         // Computes COUNCIL and STATE separately (current + previous
         // period) so the frontend can show them as extra rows alongside
         // the combined CONSOLIDATED totals. null for STATE/COUNCIL-only
         // requests, since there's nothing to break down there.
-        const isConsolidatedForBreakdown = isConsolidatedRequest;
-
         let sectorBreakdown = null;
 
-        if (isConsolidatedForBreakdown) {
+        if (isConsolidatedRequest) {
             const [currCouncil, currState, prevCouncil, prevState] = await Promise.all([
                 computeRevenueCapitalForSector("COUNCIL", currentDateRange),
                 computeRevenueCapitalForSector("STATE", currentDateRange),

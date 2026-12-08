@@ -15,10 +15,19 @@ const CreateExpenditure = () => {
   useExpenditureCalculations(form);
 
   const onSubmit = async (data) => {
-    const payload = transformDataForBackend(data);
-    await createExpenditure(payload);
-    toast.success("Expenditure created successfully");
-    navigate("/generated-expenditure");
+    try {
+      const payload = transformDataForBackend(data);
+
+      await createExpenditure(payload);
+
+      toast.success("Expenditure created successfully");
+
+      navigate("/generated-expenditure");
+    } catch (error) {
+      toast.error(
+        error.response?.data?.message || "Failed to create expenditure",
+      );
+    }
   };
 
   return <ExpenditureForm form={form} mode="create" onSubmit={onSubmit} />;

@@ -1,5 +1,6 @@
 import { createBrowserRouter, Navigate } from "react-router-dom";
 import RequireAuth from "./RequireAuth";
+import { FinancialYearAccessProvider } from "../context/FinancialYearContext";
 
 import MainSection from "../components/layout/MainSection";
 
@@ -45,6 +46,7 @@ import PendingReceipts from "../pages/cashier/PendingReceipts";
 import CashReceiptTotal from "../pages/cashier/CashReceiptTotal";
 import ChequeDetails from "../pages/cashier/ChequeDetails";
 import Grants from "../pages/home/Grants";
+import FinancialYear from "../pages/home/FinancialYear";
 // >>>>>>> origin/frontend-design
 
 const AppRoutes = createBrowserRouter([
@@ -60,7 +62,11 @@ const AppRoutes = createBrowserRouter([
     children: [
       {
         path: "/",
-        element: <MainSection />,
+        element: (
+          <FinancialYearAccessProvider>
+            <MainSection />
+          </FinancialYearAccessProvider>
+        ),
         children: [
           { index: true, element: <RoleBasedDashboard /> },
 
@@ -89,6 +95,7 @@ const AppRoutes = createBrowserRouter([
               { path: "objecthead", element: <Object_Head /> },
               { path: "plan-non-plan", element: <Plan_Non_Plan /> },
               { path: "grants", element: <Grants /> },
+              { path: "financial-year", element: <FinancialYear /> },
               { path: "state", element: <State /> },
               { path: "council", element: <Council /> },
               { path: "challan-head", element: <ChallanHead /> },

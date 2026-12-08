@@ -387,20 +387,20 @@ model challanFromBill {
 }
 
 model cashbookInformations {
-  id                      Int      @id @default(autoincrement())
+  id                      Int       @id @default(autoincrement())
   sector                  Sector?
   month                   Int?
   year                    Int?
   fromDate                DateTime?
   toDate                  DateTime?
   financialYear           String?
-  receiptCashColumn       Decimal? @db.Decimal(14, 2)
-  receiptTreasuryPla      Decimal? @db.Decimal(14, 2)
-  disbursementCashColumn  Decimal? @db.Decimal(14, 2)
-  disbursementTreasuryPla Decimal? @db.Decimal(14, 2)
-  isActive                Boolean  @default(true)
-  createdAt               DateTime @default(now())
-  updatedAt               DateTime @updatedAt
+  receiptCashColumn       Decimal?  @db.Decimal(14, 2)
+  receiptTreasuryPla      Decimal?  @db.Decimal(14, 2)
+  disbursementCashColumn  Decimal?  @db.Decimal(14, 2)
+  disbursementTreasuryPla Decimal?  @db.Decimal(14, 2)
+  isActive                Boolean   @default(true)
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 }
 
 model StateChallan {
@@ -439,6 +439,45 @@ model StateChallan {
   user                User      @relation(fields: [cashierId], references: [id])
 
   @@map("state_challans")
+}
+
+model FinancialYearAccess {
+  id            Int      @id @default(1)
+  financialYear String
+  startDate     DateTime @db.Date
+  endDate       DateTime @db.Date
+  version       Int      @default(1)
+  updatedBy     Int
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  rules FinancialYearDateRule[]
+  logs  FinancialYearAccessLog[]
+}
+
+model FinancialYearDateRule {
+  id           Int     @id @default(autoincrement())
+  accessId     Int
+  formKey      String
+  fieldKey     String
+  isRestricted Boolean @default(true)
+
+  access FinancialYearAccess @relation(fields: [accessId], references: [id], onDelete: Cascade)
+
+  @@unique([accessId, formKey, fieldKey])
+}
+
+model FinancialYearAccessLog {
+  id             Int      @id @default(autoincrement())
+  accessId       Int
+  previousConfig Json?
+  newConfig      Json
+  changedBy      Int
+  createdAt      DateTime @default(now())
+
+  access FinancialYearAccess @relation(fields: [accessId], references: [id], onDelete: Restrict)
+
+  @@index([createdAt])
 }
 
 enum SalaryType {

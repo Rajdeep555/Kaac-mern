@@ -9,7 +9,18 @@ async function startServer() {
     try {
         await prisma.$connect();
         // logger.info("Database connected");
+        console.log("=================================");
+        console.log("BACKEND STARTED");
+        console.log("PORT:", PORT);
 
+        console.log(
+            "DATABASE HOST:",
+            process.env.DATABASE_URL
+                ? new URL(process.env.DATABASE_URL).hostname
+                : "NOT SET"
+        );
+
+        console.log("================================="); 
         app.listen(PORT, () => {
             // logger.info(`Server running on port ${PORT}`);
         })

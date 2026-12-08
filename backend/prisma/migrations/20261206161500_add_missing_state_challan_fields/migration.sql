@@ -1,0 +1,8 @@
+BEGIN;
+
+ALTER TABLE "state_challans"
+ADD COLUMN "grantNo" TEXT,
+ADD COLUMN "isActive" BOOLEAN NOT NULL DEFAULT true,
+ADD COLUMN "treasuryChallanDate" TIMESTAMP(3);
+
+COMMIT;

@@ -1,8 +1,9 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { getExpenditureById } from "../../api/expenditure.api.js";
 import { TbDownload } from "react-icons/tb";
-import { FiPrinter } from "react-icons/fi";
+import { FiPrinter, FiLock } from "react-icons/fi";
+import { useFinancialYearRecordAccess } from "../../hooks/useFinancialYearRecordAccess";
 
 const DetailRow = ({ label, value }) => (
   <div className="flex flex-col sm:flex-row sm:items-start gap-1 py-3 border-b border-gray-100 last:border-0">
@@ -283,6 +284,12 @@ const printDetail = (e) => {
 const ExpenditureDetailPage = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const {
+    config,
+    ready,
+    loading: fyLoading,
+    canEdit,
+  } = useFinancialYearRecordAccess();
 
   const [expenditure, setExpenditure] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -332,6 +339,8 @@ const ExpenditureDetailPage = () => {
   }
 
   const e = expenditure;
+  const rawDate = e.voucherDate ? String(e.voucherDate).slice(0, 10) : "";
+  const editAllowed = ready && !fyLoading && canEdit(rawDate);
 
   return (
     <div className="p-6 space-y-6 max-w-5xl">
@@ -396,15 +405,40 @@ const ExpenditureDetailPage = () => {
             Download CSV
           </button>
 
-          <button
-            className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white rounded-lg transition"
-            style={{ background: "#1a3a5c" }}
-            onMouseEnter={(e) => (e.currentTarget.style.background = "#0f2744")}
-            onMouseLeave={(e) => (e.currentTarget.style.background = "#1a3a5c")}
-            onClick={() => navigate(`/expenditures/${id}`)}>
-            Edit
-          </button>
+          {editAllowed ? (
+            <button
+              className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white rounded-lg transition"
+              style={{ background: "#1a3a5c" }}
+              onMouseEnter={(e) =>
+                (e.currentTarget.style.background = "#0f2744")
+              }
+              onMouseLeave={(e) =>
+                (e.currentTarget.style.background = "#1a3a5c")
+              }
+              onClick={() => {
+                if (ready && !fyLoading && canEdit(rawDate)) {
+                  navigate(`/expenditures/${id}`);
+                }
+              }}>
+              Edit
+            </button>
+          ) : (
+            <span
+              className="flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-lg border border-gray-200 bg-gray-100 text-gray-500"
+              title="Only records in the active financial year can be edited">
+              <FiLock size={15} />
+              {fyLoading ? "Checking..." : "Locked"}
+            </span>
+          )}
         </div>
+      </div>
+
+      <div className="rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 text-sm text-gray-600">
+        {fyLoading
+          ? "Checking financial year permissions..."
+          : !ready
+            ? "Financial year configuration unavailable. Editing is disabled."
+            : `Active Financial Year: ${config?.financialYear ?? "-"}. ${editAllowed ? "This record can be edited." : "This record is locked for editing."}`}
       </div>
 
       {/* ── Voucher Information ── */}
